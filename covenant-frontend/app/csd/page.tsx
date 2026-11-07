@@ -229,17 +229,19 @@ async function loadMarket(read?: Reader, chain?: Chain): Promise<Market> {
   const real: any[] = [];
   try {
     // The whole history, for the chart (each receipt is checked on Ethereum once and remembered).
-    // Makers that have since left count too, if known or proven here before
+    // Any signer counts: a receipt is only kept if it matches a settlement on Ethereum its signer was
+    // part of, so makers that have since left still show. (If both sides signed one, the maker's wins)
     const mm = new Set([...makers.map(x => x.addr.toLowerCase()), ...known, ...provenBefore()]), rs: any[] = [];
     for (let page = 0; page < 50; page++) {
       const os = await aon.list("receipt", 100, page * 100).catch(() => []);
       for (const o of os) {
         if (String(o.payload?.settlementContract).toLowerCase() !== CSD_SETTLEMENT.toLowerCase() || !(BigInt(o.payload?.csdAmount ?? 0) > 0n)) continue;
         const signer = (await objectSigner(o))?.toLowerCase();
-        if (signer && mm.has(signer)) rs.push({ ...o, signer });
+        if (signer) rs.push({ ...o, signer });
       }
       if (os.length < 100) break;
     }
+    rs.sort((a, b) => Number(mm.has(b.signer)) - Number(mm.has(a.signer)));
     const seen = new Set<string>();
     for (let i = 0; i < rs.length; i += 8) {
       const ks = await Promise.all(rs.slice(i, i + 8).map(o => read ? realReceipt(o, read) : null));
@@ -250,7 +252,7 @@ async function loadMarket(read?: Reader, chain?: Chain): Promise<Market> {
     }
   } catch {}
   // (proven by a trade settled in the last 8 days, as before the chart took in the whole history)
-  const provenNow = real.filter(o => o.how === "settled" && Date.now() - Number(o.createdAt) <= 8 * 86400_000).map(o => o.signer);
+  const provenNow = real.filter(o => o.how === "settled" && makers.some(x => x.addr.toLowerCase() === o.signer) && Date.now() - Number(o.createdAt) <= 8 * 86400_000).map(o => o.signer);
   const proven = new Set([...known, ...provenBefore(), ...provenNow]);
   rememberProven(provenNow);
   // Proven makers take any trade; new ones small trades (see NEW_MAKER_MAX_USDC), or any, on a side

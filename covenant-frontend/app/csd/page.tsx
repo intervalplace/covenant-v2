@@ -131,6 +131,10 @@ const RELEASED_EARLY = parseAbiItem("event CsdUsdcReleasedEarly(bytes32 indexed 
 // A receipt is real if the transaction it names settled exactly that trade on the contract, the
 // maker who signed it was a party to it, and the amounts match. (Checked once per receipt.)
 const verified = new Map<string, "settled" | "released" | null>(); // receipt hash → how it really settled
+// Receipts found settled are also remembered in this browser, so the full history is checked once
+const VERIFIED_KEY = "covenant.csd.verified1";
+try { for (const [h, k] of Object.entries(JSON.parse(localStorage.getItem(VERIFIED_KEY) ?? "{}") as Record<string, any>)) if (k === "settled" || k === "released") verified.set(h, k); } catch {}
+const saveVerified = () => { try { localStorage.setItem(VERIFIED_KEY, JSON.stringify(Object.fromEntries([...verified].filter(([, k]) => k)))); } catch {} };
 async function realReceipt(o: any, read: Reader): Promise<"settled" | "released" | null> {
   if (verified.has(o.objectHash)) return verified.get(o.objectHash)!;
   let ok: "settled" | "released" | null = null;
@@ -152,6 +156,7 @@ async function realReceipt(o: any, read: Reader): Promise<"settled" | "released"
     }
   } catch {}
   verified.set(o.objectHash, ok);
+  if (ok) saveVerified();
   return ok;
 }
 // Makers proven before are remembered in this browser for 30 days (receipts can be pushed out of
@@ -223,24 +228,29 @@ async function loadMarket(read?: Reader, chain?: Chain): Promise<Market> {
   const known = new Set(CSD_MARKET_MAKERS.map(x => x.toLowerCase()));
   const real: any[] = [];
   try {
-    // (up to 200, enough for the chart's week; each is checked once and remembered)
-    const mm = new Set(makers.map(x => x.addr.toLowerCase())), rs: any[] = [];
-    for (let page = 0; page < 2; page++) {
+    // The whole history, for the chart (each receipt is checked on Ethereum once and remembered).
+    // Makers that have since left count too, if known or proven here before
+    const mm = new Set([...makers.map(x => x.addr.toLowerCase()), ...known, ...provenBefore()]), rs: any[] = [];
+    for (let page = 0; page < 50; page++) {
       const os = await aon.list("receipt", 100, page * 100).catch(() => []);
       for (const o of os) {
-        if (Date.now() - Number(o.createdAt) > 8 * 86400_000) continue;
+        if (String(o.payload?.settlementContract).toLowerCase() !== CSD_SETTLEMENT.toLowerCase() || !(BigInt(o.payload?.csdAmount ?? 0) > 0n)) continue;
         const signer = (await objectSigner(o))?.toLowerCase();
         if (signer && mm.has(signer)) rs.push({ ...o, signer });
       }
-      if (os.length < 100 || os.some(o => Date.now() - Number(o.createdAt) > 8 * 86400_000)) break;
+      if (os.length < 100) break;
     }
-    for (const o of rs) {
-      if (String(o.payload?.settlementContract).toLowerCase() !== CSD_SETTLEMENT.toLowerCase() || !(BigInt(o.payload?.csdAmount ?? 0) > 0n)) continue;
-      const k = read ? await realReceipt(o, read) : null;
-      if (k) real.push({ ...o, how: k });
+    const seen = new Set<string>();
+    for (let i = 0; i < rs.length; i += 8) {
+      const ks = await Promise.all(rs.slice(i, i + 8).map(o => read ? realReceipt(o, read) : null));
+      rs.slice(i, i + 8).forEach((o, j) => {
+        const h = String(o.payload.authHash).toLowerCase();
+        if (ks[j] && !seen.has(h)) { seen.add(h); real.push({ ...o, how: ks[j] }); }
+      });
     }
   } catch {}
-  const provenNow = real.filter(o => o.how === "settled").map(o => o.signer);
+  // (proven by a trade settled in the last 8 days, as before the chart took in the whole history)
+  const provenNow = real.filter(o => o.how === "settled" && Date.now() - Number(o.createdAt) <= 8 * 86400_000).map(o => o.signer);
   const proven = new Set([...known, ...provenBefore(), ...provenNow]);
   rememberProven(provenNow);
   // Proven makers take any trade; new ones small trades (see NEW_MAKER_MAX_USDC), or any, on a side
@@ -335,10 +345,12 @@ async function answer(objectHash: string, marketMaker: string, timeoutMs = 45_00
 // The price of real trades: makers' receipts checked against Ethereum, and buys from the moment
 // they happened (see buyTrade). Over the last day or week, as a step line from trade to trade.
 function PriceChart({ trades }: { trades: CsdMarket["recent"] }) {
-  const [range, setRange] = useState<"24h" | "7d">(() => { try { return (localStorage.getItem("covenant.csd.chart") as any) === "7d" ? "7d" : "24h"; } catch { return "24h"; } });
-  const pick = (r: "24h" | "7d") => { setRange(r); try { localStorage.setItem("covenant.csd.chart", r); } catch {} };
-  const W = 1000, H = 160, P = 8, now = Date.now(), x0 = now - (range === "24h" ? 86400_000 : 7 * 86400_000), x1 = now;
+  type Range = "24h" | "7d" | "all";
+  const [range, setRange] = useState<Range>(() => { try { const r = localStorage.getItem("covenant.csd.chart"); return r === "7d" || r === "all" ? r : "24h"; } catch { return "24h"; } });
+  const pick = (r: Range) => { setRange(r); try { localStorage.setItem("covenant.csd.chart", r); } catch {} };
   const all = [...trades].map(t => ({ at: t.at * 1000, price: Number(t.price) / 1e6, side: t.side, csd: Number(t.csdAmount) / 1e8 })).sort((a, b) => a.at - b.at);
+  const W = 1000, H = 160, P = 8, now = Date.now(), x1 = now;
+  const x0 = range === "24h" ? now - 86400_000 : range === "7d" ? now - 7 * 86400_000 : Math.min(now - 86400_000, (all[0]?.at ?? now) - (now - (all[0]?.at ?? now)) * 0.02);
   const inRange = all.filter(t => t.at >= x0);
   const before = [...all].reverse().find(t => t.at < x0); // (the line starts at the price going into the range)
   const pts = before ? [{ ...before, at: x0 }, ...inRange] : inRange;
@@ -360,21 +372,22 @@ function PriceChart({ trades }: { trades: CsdMarket["recent"] }) {
   for (let i = 1; i < pts.length; i++) d += ` H${X(pts[i].at)} V${Y(pts[i].price)}`;
   if (pts.length) d += ` H${X(x1)}`;
   const up = pts.length > 1 && pts[pts.length - 1].price >= pts[0].price;
-  const when = (t: number) => new Date(t).toLocaleString(undefined, range === "24h" ? { hour: "2-digit", minute: "2-digit" } : { month: "short", day: "numeric" });
-  const tab = (r: "24h" | "7d", label: string) => <button type="button" className={"link-btn" + (range === r ? " on" : "")} style={{ fontWeight: range === r ? 600 : 400, opacity: range === r ? 1 : 0.6 }} onClick={() => pick(r)}>{label}</button>;
+  const when = (t: number) => new Date(t).toLocaleString(undefined, range === "24h" ? { hour: "2-digit", minute: "2-digit" } : now - x0 > 300 * 86400_000 ? { year: "numeric", month: "short", day: "numeric" } : { month: "short", day: "numeric" });
+  const span = range === "24h" ? "the last 24 hours" : range === "7d" ? "the last 7 days" : "all time";
+  const tab = (r: Range, label: string) => <button type="button" className={"link-btn" + (range === r ? " on" : "")} style={{ fontWeight: range === r ? 600 : 400, opacity: range === r ? 1 : 0.6 }} onClick={() => pick(r)}>{label}</button>;
   return (
     <section className="card" aria-label="Price chart" style={{ padding: "14px 18px", marginBottom: 16 }}>
       <div className="row-between" style={{ marginBottom: 6 }}>
         <span className="stat-label">Trade price (USDC per CSD)</span>
         <span style={{ display: "flex", gap: 14, alignItems: "center" }}>
           {pts.length > 0 && <span className="faint">High {hi.toFixed(4)}, low {lo.toFixed(4)}, {inRange.length} trade{inRange.length === 1 ? "" : "s"}</span>}
-          {tab("24h", "24h")}{tab("7d", "7d")}
+          {tab("24h", "24h")}{tab("7d", "7d")}{tab("all", "All")}
         </span>
       </div>
-      {pts.length === 0 ? <div className="book-empty" style={{ height: 140, display: "grid", placeItems: "center" }}>No trades in the last {range === "24h" ? "24 hours" : "7 days"}.</div> : (
+      {pts.length === 0 ? <div className="book-empty" style={{ height: 140, display: "grid", placeItems: "center" }}>No trades in {span}.</div> : (
         <div style={{ position: "relative", height: 140 }}>
         <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" style={{ width: "100%", height: 140, display: "block", position: "absolute", inset: 0 }} role="img"
-          aria-label={`Trade price over the last ${range === "24h" ? "24 hours" : "7 days"}, from ${pts[0].price.toFixed(4)} to ${pts[pts.length - 1].price.toFixed(4)} USDC`}>
+          aria-label={`Trade price over ${span}, from ${pts[0].price.toFixed(4)} to ${pts[pts.length - 1].price.toFixed(4)} USDC`}>
           {ticks.map(v => <line key={v} x1={0} x2={W} y1={Y(v)} y2={Y(v)} stroke="currentColor" strokeOpacity="0.09" strokeWidth="1" vectorEffect="non-scaling-stroke" />)}
           <path d={d} fill="none" stroke={up ? "var(--buy, #2f7d5b)" : "var(--sell, #b4473c)"} strokeWidth="2.5" vectorEffect="non-scaling-stroke" />
           {/* (a dot per trade: a zero-length round stroke, which stays round however the chart stretches) */}

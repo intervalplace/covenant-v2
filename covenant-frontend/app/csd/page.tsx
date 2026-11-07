@@ -558,6 +558,22 @@ export default function CsdMarketPage() {
       if (maxT !== null && locks.every(v => v === null || v > maxT)) return `Trades are limited to ${fmtUsdc(maxT)} USDC each for now.`;
       return "No market maker can take that size right now. Try a smaller amount.";
     }
+    // A better price was passed over only because the trade is under that maker's smallest size: say
+    // so, rather than quietly sending a tiny trade to a much dearer maker
+    if (best) {
+      for (const x of m.makers) {
+        const o = side === "buy" ? x.sell : x.buy; if (!o || o === best.offer) continue;
+        try {
+          const p = poolOf(o), f = BigInt(o.payload.feeUsdc), minT = BigInt(o.payload.minTradeUsdc);
+          const u = side === "buy" ? quoteBuy(p, csdAmt) : quoteSell(p, csdAmt) - f, tot = side === "buy" ? u + f : u;
+          if (u < minT && (side === "buy" ? tot < best.total : tot > best.total)) {
+            const px = side === "buy" ? m.bestAsk : m.bestBid, need = side === "sell" ? minT + f : minT;
+            const csdMin = px ? (need * 100_000_000n) / px + 100_000_000n : null;
+            return `The smallest trade is ${fmtUsdc(minT)} USDC${csdMin ? ` (about ${fmtCsd(csdMin - (csdMin % 100_000_000n))} CSD)` : ""}.`;
+          }
+        } catch {}
+      }
+    }
     if (side === "buy" && usdcBal !== null && preview.total > usdcBal) return `You have ${fmtUsdc(usdcBal)} USDC.`;
     if (side === "sell" && csd.ready && csd.loaded && csdAmt + 10_000n > csd.balance) return `Your CSD wallet has ${fmtCsd(csd.balance)} CSD ready to spend.`;
     return "";

@@ -12,6 +12,7 @@ to check one.
 
 | Version | CID | Commit | Date | Notes |
 |---|---|---|---|---|
+| v1.1.21 | `bafybeib2v4p5qbtpehiir2n2nggelj5j6sfksakjemacipqa76ymvbvo5q` | `f6298807cab3` | 2026-11-08 | CSD/USDC: the chart has an All range, from every trade checked on Ethereum; a trade under the best maker's smallest size says so instead of going to a dearer maker. |
 | v1.1.20 | `bafybeihj3w2foy7ufmspgyz5a3yxlnzwu76rc5ma7vdecqauqjh52j62gu` | `29efe6b72e39` | 2026-11-07 | Liquidity, counted on chain: makers' USDC on Ethereum and the CSD at addresses they've signed for, on the Market page and beside its tab. |
 | v1.1.19 | `bafybeiaagkx444xtehi4lsdegnjjydnlpsuqiwcetc4u4qqoigsqwez2pe` | `f5ee9d4979bf` | 2026-11-05 | Receipt on a finished trade from the first second: the trade's signed order on AON, then the final receipt once it's out. |
 | v1.1.18 | `bafybeihwvlbxlyigx7j5ycz3xp6qdcbqhbkixsjqsds2voo4grabvcvyr4` | `c48f97c7a950` | 2026-11-05 | CSD/USDC is the front page; ETH/USDC moves to /eth/. |

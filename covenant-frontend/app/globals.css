@@ -448,4 +448,9 @@ a.tab { text-decoration: none; text-align: center; }
 .cv-views-sub { margin-left: 8px; font-size: 13px; font-weight: 400; color: var(--faint); }
 .cv-liquidity { margin: 0 0 28px; }
 .cv-liq-total { font-family: var(--serif); font-size: clamp(34px, 5vw, 48px); line-height: 1.15; letter-spacing: -0.01em; margin: 4px 0 8px; }
+.cv-liq-sides { display: flex; flex-wrap: wrap; gap: 16px 44px; margin: 14px 0 14px; }
+.cv-liq-sides > div { min-width: 0; }
+.cv-liq-sides dt, .cv-liq-sides dd { margin-left: 0; margin-right: 0; margin-bottom: 0; }
+.cv-liq-sides dt { margin-top: 0; }
+.cv-liq-who { font-size: 13px; color: var(--faint); margin-top: 2px; }
 .cv-liq-parts { margin: 0; font-size: 14px; color: var(--muted); line-height: 1.6; max-width: 640px; }

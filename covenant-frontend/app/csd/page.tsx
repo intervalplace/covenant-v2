@@ -108,10 +108,69 @@ type Maker = { addr: string; sell?: any; buy?: any; proven?: boolean };
 // ones go to proven makers. (A maker can't take a buyer's USDC without proving its CSD payment, and a
 // seller's USDC is locked before they pay, so the most a bad new maker costs is a wait for a refund.)
 const NEW_MAKER_MAX_USDC = 5_000_000n;
-type Market = { makers: Maker[]; provenOn: { sell: boolean; buy: boolean } /* a proven maker quotes this offer side */; asks: { price: bigint; csd: bigint }[]; bids: { price: bigint; csd: bigint }[];
+// `all` is every maker with an offer. `makers` is what the book, the prices and routing use: the
+// makers with funds behind an offer, each with only the sides that have (see `standing`).
+type Market = { all: Maker[]; makers: Maker[]; provenOn: { sell: boolean; buy: boolean } /* a proven maker quotes this offer side */; asks: { price: bigint; csd: bigint }[]; bids: { price: bigint; csd: bigint }[];
   bestAsk: bigint | null; bestBid: bigint | null; recent: CsdMarket["recent"] };
 type Route = { maker: string; offer: any; usdc: bigint; fee: bigint; total: bigint };
 const poolOf = (o: any): Pool => ({ usdc: BigInt(o.payload.poolUsdc), csd: BigInt(o.payload.poolCsd), spreadBps: BigInt(o.payload.spreadBps) });
+// What each maker holds, counted from the two networks (`countHeld`): the USDC at its Ethereum
+// address if it buys CSD, and the CSD at the addresses it has signed for if it sells it. null is
+// "couldn't be read", which is never a 0. `signed`: it signed for at least one CSD address.
+// `csdOnce` is the part of its CSD at addresses no maker before it signed for: the totals add
+// that, so an address two makers sign for is counted once, and both can still sell from it.
+type Held = { usdc?: bigint | null; csd?: bigint | null; csdOnce?: bigint | null; signed?: boolean };
+const held = new Map<string, Held>(); // by maker address, lower case
+// Whether there are funds behind a maker's offer, enough for the offer's own smallest trade.
+// Nothing an offer merely says counts: an offer with nothing behind it showed as the best price,
+// turned away every trade sent to it, and moved the price the page states.
+//   backed    there are
+//   empty     counted, and there aren't: the offer is left out of the book, the prices and routing
+//   unknown   not counted yet, or a read failed: the offer stays (a node that doesn't answer must
+//             not empty the book)
+//   unsigned  an offer to sell whose maker signed for no address: it stays, and nothing is counted for it
+type Standing = "backed" | "empty" | "unknown" | "unsigned";
+function standing(x: Maker, side: "sell" | "buy"): Standing {
+  const o = x[side], h = held.get(x.addr.toLowerCase());
+  if (!o || !h) return "unknown";
+  try {
+    const least = BigInt(o.payload.minTradeUsdc ?? 0);
+    if (side === "buy") return h.usdc == null ? "unknown" : h.usdc >= least + CSD_SALE_EXECUTOR_FEE ? "backed" : "empty"; // (its lock for a sale also holds the executor fee)
+    if (h.signed === false) return "unsigned";
+    if (h.csd == null) return "unknown";
+    return h.csd > 0n && (h.csd * midPrice(poolOf(o))) / 100_000_000n >= least ? "backed" : "empty";
+  } catch { return "unknown"; }
+}
+// The book and the best prices over the makers with funds behind an offer
+function marketOf(all: Maker[], recent: CsdMarket["recent"]): Market {
+  const makers = all.map(x => ({ ...x, sell: standing(x, "sell") === "empty" ? undefined : x.sell, buy: standing(x, "buy") === "empty" ? undefined : x.buy })).filter(x => x.sell || x.buy);
+  // Proven makers take any trade; new ones small trades (see NEW_MAKER_MAX_USDC), or any, on a side
+  // no proven maker quotes
+  const provenOn = { sell: makers.some(x => x.sell && x.proven), buy: makers.some(x => x.buy && x.proven) };
+  // The book: every maker's levels together, each maker's no deeper than what it holds (where
+  // that is counted): its last level is cut to what is left
+  const levels = (side: "asks" | "bids") => makers.flatMap(x => {
+    const o = side === "asks" ? x.sell : x.buy; if (!o) return [];
+    try {
+      const rows = ladder(poolOf(o), 5_000_000n, 8)[side], h = held.get(x.addr.toLowerCase());
+      let room = side === "asks" ? (h?.signed === true && h.csd != null ? h.csd : null) : h?.usdc ?? null; // CSD it can sell, USDC it can pay
+      if (room === null) return rows;
+      const out: typeof rows = [];
+      for (const r of rows) {
+        const need = side === "asks" ? r.csd : (r.price * r.csd) / 100_000_000n;
+        if (need > room) { const csd = side === "asks" ? room : (room * 100_000_000n) / r.price; if (csd > 0n) out.push({ ...r, csd }); break; }
+        room -= need; out.push(r);
+      }
+      return out;
+    } catch { return []; }
+  });
+  const asks = levels("asks").sort((a, b) => (a.price < b.price ? -1 : 1)).slice(0, 8);
+  const bids = levels("bids").sort((a, b) => (a.price > b.price ? -1 : 1)).slice(0, 8);
+  const best = (f: (x: Maker) => bigint | null, lowest: boolean) => makers.map(f).filter((v): v is bigint => v !== null).reduce<bigint | null>((a, b) => a === null || (lowest ? b < a : b > a) ? b : a, null);
+  const bestAsk = best(x => { try { return x.sell ? quoteBuy(poolOf(x.sell), 100_000_000n) : null; } catch { return null; } }, true);
+  const bestBid = best(x => { try { return x.buy ? quoteSell(poolOf(x.buy), 100_000_000n) : null; } catch { return null; } }, false);
+  return { all, makers, provenOn, asks, bids, bestAsk, bestBid, recent };
+}
 // Makers that declined or didn't answer are skipped for a while (remembered in this browser)
 const AVOID_KEY = "covenant.csd.avoid";
 const avoid = new Map<string, number>((() => { try { return Object.entries(JSON.parse(localStorage.getItem(AVOID_KEY) ?? "{}")) as [string, number][]; } catch { return []; } })());
@@ -257,18 +316,8 @@ async function loadMarket(read?: Reader, chain?: Chain): Promise<Market> {
   const provenNow = real.filter(o => o.how === "settled" && makers.some(x => x.addr.toLowerCase() === o.signer) && Date.now() - Number(o.createdAt) <= 8 * 86400_000).map(o => o.signer);
   const proven = new Set([...known, ...provenBefore(), ...provenNow]);
   rememberProven(provenNow);
-  // Proven makers take any trade; new ones small trades (see NEW_MAKER_MAX_USDC), or any, on a side
-  // no proven maker quotes
   for (const x of makers) x.proven = proven.has(x.addr);
-  const provenOn = { sell: makers.some(x => x.sell && x.proven), buy: makers.some(x => x.buy && x.proven) };
   try { localStorage.setItem(OFFERS_KEY, JSON.stringify(makers.flatMap(x => [x.sell?.objectHash, x.buy?.objectHash]).filter(Boolean).slice(0, 40))); } catch {}
-  // The book: every maker's levels together
-  const levels = (side: "asks" | "bids") => makers.flatMap(x => { const o = side === "asks" ? x.sell : x.buy; if (!o) return []; try { return ladder(poolOf(o), 5_000_000n, 8)[side]; } catch { return []; } });
-  const asks = levels("asks").sort((a, b) => (a.price < b.price ? -1 : 1)).slice(0, 8);
-  const bids = levels("bids").sort((a, b) => (a.price > b.price ? -1 : 1)).slice(0, 8);
-  const best = (f: (x: Maker) => bigint | null, lowest: boolean) => makers.map(f).filter((v): v is bigint => v !== null).reduce<bigint | null>((a, b) => a === null || (lowest ? b < a : b > a) ? b : a, null);
-  const bestAsk = best(x => { try { return x.sell ? quoteBuy(poolOf(x.sell), 100_000_000n) : null; } catch { return null; } }, true);
-  const bestBid = best(x => { try { return x.buy ? quoteSell(poolOf(x.buy), 100_000_000n) : null; } catch { return null; } }, false);
   // Recent trades: makers' signed receipts of trades settled on Ethereum (or the known maker's own list)
   let recent: CsdMarket["recent"] = [];
   try {
@@ -314,7 +363,54 @@ async function loadMarket(read?: Reader, chain?: Chain): Promise<Market> {
     recent = [...recent].sort((a, b) => b.at - a.at);
   } catch {}
   if (!recent.length) recent = info?.recent ?? [];
-  return { makers, provenOn, asks, bids, bestAsk, bestBid, recent };
+  return marketOf(makers, recent);
+}
+// Counts what every maker holds into `held`, and says whether every read answered. A read that
+// fails is never a 0: each is tried three times; one that still fails is stood in for by what the
+// same read gave last, and with nothing read before, that holding is unknown (null).
+const lastRead = new Map<string, bigint>();
+async function countHeld(all: Maker[], usdcAt: (a: Address) => Promise<bigint>, node: ReturnType<typeof csdNode>, gone: () => boolean): Promise<boolean> {
+  let whole = true;
+  const read = async (key: string, f: () => Promise<bigint>): Promise<bigint | null> => {
+    for (let i = 0; i < 3 && !gone(); i++) {
+      try { const v = await f(); lastRead.set(key, v); return v; } catch { if (i < 2) await sleep(1500 * (i + 1)); }
+    }
+    whole = false;
+    return lastRead.get(key) ?? null;
+  };
+  const vals = new Map<string, bigint | null>(); // each address is read once in a count
+  for (const x of all) {
+    const addr = x.addr.toLowerCase(), h: Held = {};
+    if (x.buy) h.usdc = await read(`usdc:${addr}`, () => usdcAt(x.addr as Address));
+    if (x.sell) {
+      const digest = csdReservesDigest(x.addr);
+      const listed = Array.isArray(x.sell.payload?.reserves?.csd) ? x.sell.payload.reserves.csd.slice(0, 50) : [];
+      let sum: bigint | null = 0n, once: bigint | null = 0n;
+      const mine = new Set<string>();
+      h.signed = false;
+      for (const r of listed) {
+        const a = String(r?.addr ?? "").toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(a) || csdSignerAddress(digest, String(r?.sig ?? "") as CHex)?.toLowerCase() !== a) continue;
+        h.signed = true;
+        if (mine.has(a)) continue;
+        mine.add(a);
+        const first = !vals.has(a);
+        // Every coin the newest block has at the address, those being spent in a waiting
+        // transaction too: a maker that splits or gathers its own coins spends all of them to
+        // itself, and left out, its whole inventory read as nothing until the next block
+        const v = first ? await read(`csd:${a}`, async () => (await node.utxosAt(a as CHex, true)).reduce((t, c) => t + c.value, 0n)) : vals.get(a)!;
+        vals.set(a, v);
+        sum = sum === null || v === null ? null : sum + v;
+        if (first) once = once === null || v === null ? null : once + v;
+      }
+      h.csd = sum; h.csdOnce = sum === null ? null : once;
+    }
+    if (gone()) return false;
+    held.set(addr, h);
+  }
+  const now = new Set(all.map(x => x.addr.toLowerCase()));
+  for (const k of [...held.keys()]) if (!now.has(k)) held.delete(k);
+  return whole;
 }
 // The best maker for a trade of `csd` (buy: least USDC to pay; sell: most USDC received), within each maker's limits
 function routes(mk: Market, side: Side, csd: bigint): Route[] {
@@ -327,6 +423,9 @@ function routes(mk: Market, side: Side, csd: bigint): Route[] {
       const size = side === "buy" ? usdc + fee : usdc + CSD_SALE_EXECUTOR_FEE; // (a sale's lock also holds the executor fee)
       if (usdc <= 0n || size > BigInt(o.payload.maxTradeUsdc) || usdc < BigInt(o.payload.minTradeUsdc)) continue;
       if (!x.proven && mk.provenOn[side === "buy" ? "sell" : "buy"] && (side === "buy" ? usdc + fee : usdc) > NEW_MAKER_MAX_USDC) continue; // (a new maker: small trades)
+      // (nor a trade larger than what it holds, where that is counted: it could only turn it down)
+      const h = held.get(x.addr.toLowerCase());
+      if (side === "buy" ? h?.signed === true && h.csd != null && csd > h.csd : h?.usdc != null && size > h.usdc) continue;
       out.push({ maker: String(o.payload.marketMaker), offer: o, usdc, fee, total: side === "buy" ? usdc + fee : usdc });
     } catch {}
   }
@@ -871,11 +970,13 @@ export default function CsdMarketPage() {
         try {
           if (x.sell && (x.proven || !m.provenOn.sell)) {
             const p = poolOf(x.sell), C = Number(p.csd) / 1e8, P = Number(midPrice(p)) / 1e6, T = M * (1 + pct);
-            if (P < T) buyCsd += Math.min(C * (1 - Math.sqrt(P / T)), C / 2); // (a pool sells at most half its CSD in one go)
+            const h = held.get(x.addr.toLowerCase()), has = h?.signed === true && h.csd != null ? Number(h.csd) / 1e8 : Infinity; // (nor more than the maker holds)
+            if (P < T) buyCsd += Math.min(C * (1 - Math.sqrt(P / T)), C / 2, has); // (a pool sells at most half its CSD in one go)
           }
           if (x.buy && (x.proven || !m.provenOn.buy)) {
             const p = poolOf(x.buy), C = Number(p.csd) / 1e8, P = Number(midPrice(p)) / 1e6, T = M * (1 - pct);
-            if (P > T) { const q = C * (Math.sqrt(P / T) - 1); sellUsdc += Number(quoteSell(p, BigInt(Math.round(q * 1e8)))) / 1e6; }
+            const has = held.get(x.addr.toLowerCase())?.usdc;
+            if (P > T) { const q = C * (Math.sqrt(P / T) - 1); sellUsdc += Math.min(Number(quoteSell(p, BigInt(Math.round(q * 1e8)))) / 1e6, has != null ? Number(has) / 1e6 : Infinity); }
           }
         } catch {}
       }
@@ -906,65 +1007,44 @@ export default function CsdMarketPage() {
 
   // Liquidity, counted from the chains: each maker's USDC at its Ethereum address (if it buys CSD) and
   // the CSD at the addresses it has signed for (if it sells it). Nothing an offer merely says counts.
-  //
-  // A read that fails is never a 0. Each is tried three times; one that still fails is stood in for
-  // by what the same read gave last, and with nothing read before, its side is unknown (null) and
-  // shown as that. After a count with a failed read the next one comes in 20 seconds, not two minutes.
-  // `sellers` and `buyers` are the makers each figure is counted at: those with a sell offer and an
-  // address they signed for, and those with a buy offer.
-  const [liq, setLiq] = useState<{ usdc: bigint | null; csd: bigint | null; sellers: number; buyers: number; maxTrade: bigint | null } | null>(null);
-  const lastRead = useRef(new Map<string, bigint>());
+  // The count (`countHeld`) fills `held`; the book and the prices follow it at once, and so do the
+  // figures here, which are the funds behind the offers that count. After a count with a failed
+  // read the next one comes in 20 seconds, not two minutes.
+  const [counted, setCounted] = useState(false);
   const marketRef = useRef(m); marketRef.current = m;
-  const makersKey = m?.makers.map(x => `${x.addr}:${x.sell?.objectHash ?? ""}:${x.buy?.objectHash ?? ""}`).join() ?? "";
+  const makersKey = m?.all.map(x => `${x.addr}:${x.sell?.objectHash ?? ""}:${x.buy?.objectHash ?? ""}`).join() ?? "";
   useEffect(() => {
     if (!makersKey || !publicClient) return;
     let gone = false, timer: ReturnType<typeof setTimeout> | undefined;
     const node = independentNode ?? csdNode(`${CSD_MM_URL}/api/csd`);
-    // Whether every read answered
-    const count = async (): Promise<boolean> => {
-      const mk = marketRef.current; if (!mk) return true;
-      let usdc: bigint | null = 0n, csdHeld: bigint | null = 0n, sellers = 0, buyers = 0, maxTrade: bigint | null = null, whole = true;
-      const read = async (key: string, f: () => Promise<bigint>): Promise<bigint | null> => {
-        for (let i = 0; i < 3 && !gone; i++) {
-          try { const v = await f(); lastRead.current.set(key, v); return v; } catch { if (i < 2) await sleep(1500 * (i + 1)); }
-        }
-        whole = false;
-        return lastRead.current.get(key) ?? null;
-      };
-      const seen = new Set<string>(); // an address is counted once, whichever makers list it
-      for (const x of mk.makers) {
-        for (const o of [x.sell, x.buy]) { try { const t = BigInt(o?.payload?.maxTradeUsdc ?? 0); if (t > 0n && (maxTrade === null || t > maxTrade)) maxTrade = t; } catch {} }
-        if (x.buy) {
-          buyers++;
-          const v = await read(`usdc:${x.addr.toLowerCase()}`, async () => await publicClient.readContract({ address: CSD_USDC, abi: usdcPermitAbi, functionName: "balanceOf", args: [x.addr as Address] }) as bigint);
-          usdc = usdc === null || v === null ? null : usdc + v;
-        }
-        if (x.sell) {
-          const digest = csdReservesDigest(x.addr);
-          const listed = Array.isArray(x.sell.payload?.reserves?.csd) ? x.sell.payload.reserves.csd.slice(0, 50) : [];
-          let signedFor = false;
-          for (const r of listed) {
-            const a = String(r?.addr ?? "").toLowerCase();
-            if (!/^0x[0-9a-f]{40}$/.test(a) || csdSignerAddress(digest, String(r?.sig ?? "") as CHex)?.toLowerCase() !== a) continue;
-            signedFor = true;
-            if (seen.has(a)) continue;
-            seen.add(a);
-            // Every coin the newest block has at the address, those being spent in a waiting
-            // transaction too: a maker that splits or gathers its own coins spends all of them to
-            // itself, and left out, its whole inventory read as nothing until the next block
-            const v = await read(`csd:${a}`, async () => (await node.utxosAt(a as CHex, true)).reduce((s, c) => s + c.value, 0n));
-            csdHeld = csdHeld === null || v === null ? null : csdHeld + v;
-          }
-          if (signedFor) sellers++;
-        }
-      }
-      if (!gone) setLiq({ usdc, csd: csdHeld, sellers, buyers, maxTrade });
-      return whole;
+    const again = async () => {
+      const mk = marketRef.current;
+      const whole = mk ? await countHeld(mk.all, a => publicClient.readContract({ address: CSD_USDC, abi: usdcPermitAbi, functionName: "balanceOf", args: [a] }) as Promise<bigint>, node, () => gone).catch(() => false) : true;
+      if (gone) return;
+      setM(prev => prev ? marketOf(prev.all, prev.recent) : prev);
+      setCounted(true);
+      timer = setTimeout(again, whole ? 120_000 : 20_000);
     };
-    const again = async () => { const whole = await count().catch(() => false); if (!gone) timer = setTimeout(again, whole ? 120_000 : 20_000); };
     again();
     return () => { gone = true; clearTimeout(timer); };
   }, [makersKey, publicClient]);
+  // `sellers` and `buyers` are the makers each figure is counted at. A side is null while a read
+  // behind it has failed with nothing read before: unknown, and shown as that.
+  const liq = useMemo(() => {
+    if (!m || !counted) return null;
+    let usdc: bigint | null = 0n, csd: bigint | null = 0n, sellers = 0, buyers = 0, maxTrade: bigint | null = null;
+    for (const x of m.all) {
+      const h = held.get(x.addr.toLowerCase()); if (!h) continue; // (a maker seen since the last count: the next one has it)
+      for (const side of ["sell", "buy"] as const) {
+        const o = x[side], st = standing(x, side);
+        if (!o || st === "empty" || st === "unsigned") continue;
+        try { const t = BigInt(o.payload?.maxTradeUsdc ?? 0); if (t > 0n && (maxTrade === null || t > maxTrade)) maxTrade = t; } catch {}
+        if (side === "sell") { sellers++; csd = st === "unknown" || csd === null || h.csdOnce == null ? null : csd + h.csdOnce; }
+        else { buyers++; usdc = st === "unknown" || usdc === null ? null : usdc + (h.usdc ?? 0n); }
+      }
+    }
+    return { usdc, csd, sellers, buyers, maxTrade };
+  }, [m, counted]);
   const liqValue = liq && liq.usdc !== null && liq.csd !== null && mid !== null ? liq.usdc + liq.csd * mid / 100_000_000n : null; // in USDC (6 decimals)
   const atMakers = (n: number) => `at ${n} market maker${n === 1 ? "" : "s"}`;
   const compact = (v: bigint) => { const n = Number(v) / 1e6; return n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : n.toFixed(0); };

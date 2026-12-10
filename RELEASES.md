@@ -12,6 +12,7 @@ to check one.
 
 | Version | CID | Commit | Date | Notes |
 |---|---|---|---|---|
+| v1.1.23 | `bafybeicr25yqxuhh2x5wajy2wecas2vfvpogahlqermvnvwme6hx4l37pi` | `43af95622ffa` | 2026-12-10 | CSD/USDC: an offer counts only with funds behind it. Offers from a maker that does not hold the CSD or USDC for its own smallest trade are left out of the book, the prices, the count of market makers and routing; a trade larger than what a maker holds is not sent to it. Where holdings can't be read, offers stay. How it works is rewritten with CSD/USDC first. |
 | v1.1.22 | `bafybeig7j6uqm2zsebk6ytpewqoffubtn2tpufclntoaxoua2tpmrhnyji` | `90e40924d1c4` | 2026-12-10 | Liquidity, counted on chain: whole CSD amounts show whole (1,000 CSD showed as "1,"); a maker's CSD counts while it splits its own coins; a read that fails says so instead of counting as 0; labelled figures for each side, with how many market makers each is counted at. |
 | v1.1.21 | `bafybeib2v4p5qbtpehiir2n2nggelj5j6sfksakjemacipqa76ymvbvo5q` | `f6298807cab3` | 2026-11-08 | CSD/USDC: the chart has an All range, from every trade checked on Ethereum; a trade under the best maker's smallest size says so instead of going to a dearer maker. |
 | v1.1.20 | `bafybeihj3w2foy7ufmspgyz5a3yxlnzwu76rc5ma7vdecqauqjh52j62gu` | `29efe6b72e39` | 2026-11-07 | Liquidity, counted on chain: makers' USDC on Ethereum and the CSD at addresses they've signed for, on the Market page and beside its tab. |

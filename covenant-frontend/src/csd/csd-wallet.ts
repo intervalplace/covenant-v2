@@ -132,14 +132,33 @@ export function signTx(tx: CsdTx, keys: CsdKey[]): CsdTx {
 
 export type CsdUtxo = { txid: Hex; vout: number; value: bigint; key: CsdKey };
 
-// A plain payment: picks inputs (largest first), pays `to`, change to `change`
+// What a payment pays. From the height the network's rules change, a node takes a transaction only
+// if it pays at least 0.0001 and 1 base unit a byte, and by default (what the pools run) asks 0.001
+// and 10 a byte; and no output may be under 0.0001. Paid now, all of it is also fine before that
+// height, so a payment made just before it still goes through after it.
+export const CSD_PAYMENT_FEE = 100_000n;          // 0.001 CSD: a node's default for anything under 10,000 bytes
+export const CSD_FEE_PER_BYTE = 10n;
+export const CSD_MIN_OUTPUT = 10_000n;            // 0.0001 CSD: the smallest coin from that height
+// The size of a payment signed by this wallet (every signature is 99 bytes), and its fee
+export const paymentBytes = (inputs: number, outputs: number) => 4 + 8 + inputs * (32 + 4 + 8 + 99) + 8 + outputs * 28 + 4 + 4;
+export function paymentFee(inputs: number, outputs: number): bigint {
+  const byBytes = BigInt(paymentBytes(inputs, outputs)) * CSD_FEE_PER_BYTE;
+  return byBytes > CSD_PAYMENT_FEE ? byBytes : CSD_PAYMENT_FEE;
+}
+
+// A plain payment: picks inputs (largest first), pays `to`, change to `change`. The fee is
+// `fee` when given, else what a node asks for its size (paymentFee). Change too small to be a
+// coin (under CSD_MIN_OUTPUT) is left to the fee instead.
 export function buildPayment(args: { utxos: CsdUtxo[]; to: CsdTxOut[]; change: Hex; fee?: bigint }): { tx: CsdTx; txid: Hex; spent: CsdOutPoint[] } {
-  const fee = args.fee ?? 10_000n;
-  const need = args.to.reduce((s, o) => s + o.value, 0n) + fee;
+  const sent = args.to.reduce((s, o) => s + o.value, 0n);
   const sorted = [...args.utxos].sort((a, b) => (b.value > a.value ? 1 : b.value < a.value ? -1 : 0));
   const picked: CsdUtxo[] = []; let total = 0n;
-  for (const u of sorted) { if (total >= need) break; picked.push(u); total += u.value; }
-  if (total < need) throw new Error("INSUFFICIENT_CSD");
+  const feeFor = (inputs: number) => args.fee ?? paymentFee(inputs, args.to.length + 1);
+  for (const u of sorted) { if (picked.length && total >= sent + feeFor(picked.length)) break; picked.push(u); total += u.value; }
+  let fee = feeFor(picked.length);
+  if (total < sent + fee) throw new Error("INSUFFICIENT_CSD");
+  if (total - sent - fee < CSD_MIN_OUTPUT) fee = total - sent;
+  const need = sent + fee;
   const outputs = [...args.to];
   if (total > need) outputs.push({ value: total - need, addr20: args.change });
   const unsigned: CsdTx = { version: 1, inputs: picked.map(u => ({ prevout: { txid: u.txid, vout: u.vout }, scriptSig: new Uint8Array(0) })), outputs, locktime: 0 };

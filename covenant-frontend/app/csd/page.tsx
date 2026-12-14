@@ -16,7 +16,7 @@ import {
   CSD_ENABLED, CSD_SALE_EXECUTOR_FEE, CSD_MM_URL, CSD_SETTLEMENT, CSD_USDC, CSD_GENESIS, CSD_BUY_CONFIRMATIONS, CSD_EXPLORER, CSD_NODE_URL, CSD_TARGET_REF, CSD_MARKET_MAKERS, csdSettleAbi, csdRefundAbi,
   CSD_AUTH_TYPES, PERMIT_TYPES, csdDomain, csdSettlementAbi, usdcPermitAbi, mmGet, type CsdMarket,
 } from "@/csd/config";
-import { addr20ToBytes32, csdAddressProof, csdTxid, incomingPaymentLooksReal, txToNodeJson, txFromNodeJson, bitsToTarget, csdNode, csdSaleRequestDigest, csdSignDigest, csdSignerAddress, csdReservesDigest, type Hex as CHex, type CsdUtxo } from "@/csd/csd-wallet";
+import { addr20ToBytes32, csdAddressProof, csdTxid, incomingPaymentLooksReal, txToNodeJson, txFromNodeJson, bitsToTarget, csdNode, csdSaleRequestDigest, csdSignDigest, csdSignerAddress, csdReservesDigest, paymentFee, type Hex as CHex, type CsdUtxo } from "@/csd/csd-wallet";
 import { quoteBuy, quoteSell, midPrice, ladder, afterBuy, afterSell, type Pool } from "@/csd/pool";
 import { aonApi, buyAuthorizationObject, saleRequestObject, salePaymentObject, objectSigner } from "@/csd/aon-client";
 import { aonFetch } from "@/endpoints";
@@ -513,6 +513,8 @@ export default function CsdMarketPage() {
   const { signTypedDataAsync } = useSignTypedData();
   const { writeContractAsync } = useWriteContract();
   const csd = useCsdWallet(address);
+  // the network fee of a payment from all of this wallet's coins: 0.001 CSD (csd-wallet.ts, paymentFee)
+  const csdFee = paymentFee(Math.max(1, csd.coins.length), 2);
   const reader = useMemo<Reader | undefined>(() => publicClient
     ? (h) => publicClient.getTransactionReceipt({ hash: h }).then(r => r as any, () => null) : undefined, [publicClient]);
   const chain = useMemo<Chain | undefined>(() => publicClient ? { read: reader, settled: async (h: Hex) => {
@@ -691,7 +693,7 @@ export default function CsdMarketPage() {
       }
     }
     if (side === "buy" && usdcBal !== null && preview.total > usdcBal) return `You have ${fmtUsdc(usdcBal)} USDC.`;
-    if (side === "sell" && csd.ready && csd.loaded && csdAmt + 10_000n > csd.balance) return `Your CSD wallet has ${fmtCsd(csd.balance)} CSD ready to spend.`;
+    if (side === "sell" && csd.ready && csd.loaded && csdAmt + csdFee > csd.balance) return `Your CSD wallet has ${fmtCsd(csd.balance)} CSD ready to spend.`;
     return "";
   })();
 
@@ -1118,7 +1120,7 @@ export default function CsdMarketPage() {
       </div>
       {balanceLine && (
         <p className="cv-balance">{balanceLine}
-          {side === "sell" && csd.ready && csd.balance > 10_000n && <>{" "}<button className="link-btn" onClick={() => setAmount(formatUnits(csd.balance - 10_000n, 8))}>Sell all</button></>}
+          {side === "sell" && csd.ready && csd.balance > csdFee && <>{" "}<button className="link-btn" onClick={() => setAmount(formatUnits(csd.balance - csdFee, 8))}>Sell all</button></>}
         </p>
       )}
     </section>
@@ -1157,10 +1159,10 @@ export default function CsdMarketPage() {
             <div className="col" style={{ gap: 8, marginTop: 10 }}>
               <input value={sendTo} onChange={e => setSendTo(e.target.value)} placeholder="CSD address (40 characters)" autoComplete="off" spellCheck={false} />
               <div className="field-unit"><input inputMode="decimal" value={sendAmt} onChange={e => setSendAmt(e.target.value.replace(",", "."))} placeholder="0.00" /><span className="unit">CSD</span></div>
-              {/* Max: all of it that can be sent now, less the network fee (0.0001 CSD) */}
+              {/* Max: all of it that can be sent now, less the network fee (0.001 CSD) */}
               <div className="row-between faint" style={{ fontSize: 13 }}>
-                <span>{fmtCsd(csd.balance > 10_000n ? csd.balance - 10_000n : 0n)} CSD can be sent now</span>
-                <button type="button" className="link-btn" disabled={csd.balance <= 10_000n} onClick={() => setSendAmt(formatUnits(csd.balance - 10_000n, 8))}>Max</button>
+                <span>{fmtCsd(csd.balance > csdFee ? csd.balance - csdFee : 0n)} CSD can be sent now</span>
+                <button type="button" className="link-btn" disabled={csd.balance <= csdFee} onClick={() => setSendAmt(formatUnits(csd.balance - csdFee, 8))}>Max</button>
               </div>
               <button className="btn-secondary" onClick={sendCsd} disabled={!!busy}>Send</button>
             </div>
